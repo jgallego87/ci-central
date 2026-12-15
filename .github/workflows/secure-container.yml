@@ -1,0 +1,78 @@
+name: Central secure container pipeline
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: Lowercase GHCR image name, for example api-demo
+        required: true
+        type: string
+    secrets:
+      registry-token:
+        description: Token with permission to publish packages to GHCR
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-scan-publish:
+    name: Build, scan and publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Prepare Node environment
+        uses: jgallego87/ci-central/.github/actions/setup-ambiente@main
+        with:
+          node-version: '22'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local image for scanning
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ci-image:scan-${{ github.sha }}
+
+      - name: Block images with critical vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ci-image:scan-${{ github.sha }}
+          format: table
+          vuln-type: os,library
+          severity: CRITICAL
+          exit-code: '1'
+          ignore-unfixed: false
+          scan-type: image
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.registry-token }}
+
+      - name: Generate image tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ inputs.image-name }}
+          tags: |
+            type=sha,format=long
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Publish scanned image
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        shell: bash
+        run: |
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag "ci-image:scan-${GITHUB_SHA}" "$tag"
+            docker push "$tag"
+          done <<< "$IMAGE_TAGS"
